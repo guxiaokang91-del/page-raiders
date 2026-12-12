@@ -1,0 +1,43 @@
+<?php
+declare(strict_types=1);
+$dir=getenv('WEB_BLASTER_DATA_DIR');if(!$dir||!str_contains(str_replace('\\','/',$dir),'isolation'))throw new RuntimeException('Isolated data required');require getenv('RAIDERS_CANDIDATE')?:dirname(__DIR__).'/src/game.php';$_SERVER['REMOTE_ADDR']='127.0.0.1';$_COOKIE=[];$db=store();$db->exec('DELETE FROM limits');$rows=[];
+function econ_check(string $name,bool $ok,mixed $actual=null):void{global $rows;$rows[]=['scenario'=>$name,'input'=>'isolated synthetic accounts, balances and rooms; passwords/cookies/tokens omitted','expected'=>'PASS','actual'=>$actual,'status'=>$ok?'PASS':'FAIL'];echo ($ok?'PASS ':'FAIL ').$name,PHP_EOL;}
+function econ_action(string $action,array $extra=[]):array{global $db;return handle_action($db,['action'=>$action]+$extra);}
+function econ_expect_error(string $name,int $status,callable $call):void{try{$call();econ_check($name,false);}catch(GameError $e){econ_check($name,$e->getCode()===$status,$e->getCode());}}
+function econ_cred(array $room):array{return array_intersect_key($room,array_flip(['code','id','token']));}
+function econ_room_edit(array $room,callable $edit):void{global $db;$q=$db->prepare('SELECT state,scene FROM rooms WHERE code=?');$q->execute([$room['code']]);$row=$q->fetch(PDO::FETCH_ASSOC);$s=json_decode($row['state'],true);$scene=json_decode($row['scene'],true);$edit($s,$scene);$db->prepare('UPDATE rooms SET state=?,scene=? WHERE code=?')->execute([json_encode($s),json_encode($scene),$room['code']]);}
+function econ_sync(array $room,array $shots=[]):array{return econ_action('sync',econ_cred($room)+['epoch'=>1,'state'=>['x'=>400,'y'=>600,'weapon'=>'pistol'],'shots'=>$shots]);}
+function econ_me(array $result,array $room):array{return array_values(array_filter($result['state']['players'],fn($p)=>$p['id']===$room['id']))[0];}
+try{
+ $r=econ_action('account');econ_check('guest account and public catalog',$r['account']===null&&count($r['catalog'])===8);
+ econ_expect_error('guest cannot trade',401,fn()=>econ_action('buy',['item'=>'ammo:pistol','quantity'=>1,'requestId'=>bin2hex(random_bytes(16))]));
+ $room=econ_action('create',['url'=>'demo']);econ_room_edit($room,function(&$s,&$scene){$scene=['width'=>1200,'height'=>1100,'title'=>'Economy fixture','source'=>'isolated','nodes'=>[]];$now=microtime(true);$s['drops']=[];foreach([['weapon','smg',1],['weapon','smg',1],['weapon','shotgun',1],['weapon','rocket',1],['ammo','pistol',12],['ammo','smg',30],['ammo','shotgun',6],['ammo','rocket',2],['coin','coin',100]] as [$kind,$weapon,$amount])$s['drops'][]=['id'=>bin2hex(random_bytes(8)),'kind'=>$kind,'weapon'=>$weapon,'amount'=>$amount,'x'=>400,'y'=>600,'born'=>$now,'updated'=>$now];});
+ econ_sync($room);$r=econ_sync($room);$p=econ_me($r,$room);econ_check('duplicate guns and all ammunition are collectible',$p['gunCounts']['smg']===2&&$p['ammo']['pistol']===62&&$p['ammo']['rocket']===2&&!$r['state']['drops'],$p['gunCounts']);econ_check('coin pickups add a separate balance',$p['coins']===100,$p['coins']);
+ $name='QA'.bin2hex(random_bytes(4));$password='Test!'.bin2hex(random_bytes(10));$r=econ_action('register',['username'=>$name,'password'=>$password]+econ_cred($room));$account=$r['account'];$session1=$_COOKIE['raiders_session'];$a=current_account($db);
+ econ_check('registration saves guest tradeable bag exactly once',$account['bag']['guns']['smg']===2&&$account['bag']['ammo']['pistol']===12&&$account['coins']===100,$account['bag']);
+ econ_check('account response excludes password and session secrets',!str_contains(json_encode($r),'password_hash')&&!str_contains(json_encode($r),$password)&&!str_contains(json_encode($r),$session1));
+ $q=$db->prepare('SELECT password_hash FROM accounts WHERE id=?');$q->execute([$a['id']]);$stored=$q->fetchColumn();econ_check('password stored only as verifiable one-way hash',$stored!==$password&&password_verify($password,$stored));
+ $q=$db->prepare('SELECT token_hash FROM account_sessions WHERE account_id=?');$q->execute([$a['id']]);econ_check('session tokens hashed in database',in_array(hash('sha256',$session1),$q->fetchAll(PDO::FETCH_COLUMN),true));
+ econ_expect_error('case-insensitive duplicate username rejected',409,fn()=>econ_action('register',['username'=>strtolower($name),'password'=>$password]));
+ econ_expect_error('wrong password rejected',401,fn()=>econ_action('login',['username'=>$name,'password'=>'WrongPassword!']));
+ econ_expect_error('starter gift is not sellable',409,fn()=>econ_action('sell',['item'=>'ammo:pistol','quantity'=>13,'requestId'=>bin2hex(random_bytes(16))]));
+ $request=bin2hex(random_bytes(16));$r=econ_action('sell',['item'=>'gun:smg','quantity'=>1,'requestId'=>$request]);econ_check('sell one duplicate gun for official price',$r['account']['bag']['guns']['smg']===1&&$r['account']['coins']===160,$r['receipt']);
+ $r=econ_action('sell',['item'=>'gun:smg','quantity'=>1,'requestId'=>$request]);econ_check('sale retry is idempotent',$r['account']['bag']['guns']['smg']===1&&$r['account']['coins']===160);
+ econ_expect_error('same trade id cannot change quantity',409,fn()=>econ_action('sell',['item'=>'gun:smg','quantity'=>2,'requestId'=>$request]));
+ $r=econ_action('buy',['item'=>'ammo:pistol','quantity'=>10,'price'=>0,'requestId'=>bin2hex(random_bytes(16))]);econ_check('buy uses server price and persists ammunition',$r['account']['coins']===140&&$r['account']['bag']['ammo']['pistol']===22,$r['account']['coins']);
+ econ_expect_error('insufficient coins does not overdraw',409,fn()=>econ_action('buy',['item'=>'gun:rocket','quantity'=>1,'requestId'=>bin2hex(random_bytes(16))]));
+ econ_expect_error('negative quantity rejected',400,fn()=>econ_action('sell',['item'=>'ammo:rocket','quantity'=>-1,'requestId'=>bin2hex(random_bytes(16))]));
+ econ_expect_error('fractional quantity rejected',400,fn()=>econ_action('buy',['item'=>'ammo:pistol','quantity'=>1.5,'requestId'=>bin2hex(random_bytes(16))]));
+ $r=econ_action('loadout',['weapons'=>['smg','rocket']]);econ_check('owned loadout persists',$r['account']['loadout']['smg']&&$r['account']['loadout']['rocket']&&!$r['account']['loadout']['shotgun']);
+ $_COOKIE=[];$r=econ_action('login',['username'=>strtolower($name),'password'=>$password]);$session2=$_COOKIE['raiders_session'];econ_check('second device login restores same wallet',$session1!==$session2&&$r['account']['coins']===140&&$r['account']['bag']['guns']['smg']===1);
+ $db->exec('DELETE FROM limits');$new=econ_action('create',['url'=>'demo']);$p=econ_me($new,$new);econ_check('new round equips purchased or picked loadout with correct ammo',in_array('smg',$p['owned'],true)&&in_array('rocket',$p['owned'],true)&&!in_array('shotgun',$p['owned'],true)&&$p['ammo']['pistol']===72&&$p['ammo']['smg']===30,$p['ammo']);
+ econ_room_edit($new,function(&$s,&$scene){$scene=['width'=>1200,'height'=>1100,'title'=>'Free rounds','source'=>'isolated','nodes'=>[]];});
+ for($i=0;$i<50;$i++){econ_room_edit($new,function(&$s)use($new){$s['players'][$new['id']]['credit']=1.2;});econ_sync($new,[['id'=>sprintf('%016x',3000+$i),'x'=>400,'y'=>600,'angle'=>0,'weapon'=>'pistol']]);}
+ econ_check('fifty starter shots do not consume tradeable stock',current_account($db)['bag']['ammo']['pistol']===22);
+ econ_room_edit($new,function(&$s)use($new){$s['players'][$new['id']]['credit']=1.2;});$shot=['id'=>'affaffaffaffaffa','x'=>400,'y'=>600,'angle'=>0,'weapon'=>'pistol'];econ_sync($new,[$shot]);econ_sync($new,[$shot]);econ_check('first paid-stock shot consumes exactly one globally',current_account($db)['bag']['ammo']['pistol']===21);
+ $_COOKIE=['raiders_session'=>$session1];econ_check('first device sees stock spent on second device',econ_action('account')['account']['bag']['ammo']['pistol']===21);
+ $r=econ_action('logout');econ_check('logout clears and revokes only current session',$r['account']===null&&current_account($db)===null);$_COOKIE=['raiders_session'=>$session2];econ_check('other device session stays valid',current_account($db)!==null);
+ $db->exec('DELETE FROM limits');for($i=0;$i<6;$i++)econ_action('login',['username'=>$name,'password'=>$password]);$q=$db->prepare('SELECT count(*) FROM account_sessions WHERE account_id=?');$q->execute([$a['id']]);econ_check('session count bounded at five',(int)$q->fetchColumn()===5);
+ $password='';$_COOKIE=[];
+}catch(Throwable $e){econ_check('economy runner exception',false,get_class($e).': '.$e->getMessage());}
+$report=['rows'=>$rows,'passed'=>count(array_filter($rows,fn($r)=>$r['status']==='PASS')),'failed'=>count(array_filter($rows,fn($r)=>$r['status']==='FAIL'))];file_put_contents(getenv('RAIDERS_RESULT'),json_encode($report,JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE));echo json_encode(['passed'=>$report['passed'],'failed'=>$report['failed']]),PHP_EOL;exit($report['failed']?1:0);

@@ -1,0 +1,9 @@
+/var/*
+!/var/.gitkeep
+/test-results/
+/PROMOTION_PLAYBOOK.md
+/tests/*
+!/tests/loot-ballistics.php
+!/tests/economy-acceptance.php
+!/tests/settlement-page.php
+!/tests/growth-presets-analytics.php
